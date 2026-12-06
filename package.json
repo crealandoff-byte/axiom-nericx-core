@@ -6,7 +6,7 @@
   "description": "Noyau AXIOM Néricx : orchestration centrale indépendante du substrat d'inférence.",
   "scripts": {
     "dev": "netlify dev",
-    "test": "node tests/memoire.test.mjs && node tests/noyau.test.mjs && node tests/registre.test.mjs"
+    "test": "node tests/memoire.test.mjs && node tests/noyau.test.mjs && node tests/registre.test.mjs && node tests/sante.test.mjs && node tests/revision.test.mjs && node tests/memoire-persistante.test.mjs && node tests/chat.test.mjs"
   },
   "devDependencies": {
     "netlify-cli": "^23.0.0"
