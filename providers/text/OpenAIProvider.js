@@ -6,21 +6,30 @@ import { InferenceProvider } from "../../services/axiom-core/InferenceProvider.j
  * Ne contient AUCUNE règle d'identité : il traduit un appel générique
  * en appel HTTP. C'est le Core qui décide quoi dire et à qui.
  * La clé vient de l'environnement serveur, jamais du client.
+ *
+ * v1.1.0 (recherche 2026-12-06, branche recherche/audit-mistral-2026-12-06) :
+ * la sonde de santé PROBE réellement le fournisseur (GET /models,
+ * aucun token consommé) au lieu de déclarer "active" sur la simple
+ * présence de la clé. Corrige le défaut d'audit A : une clé invalide
+ * ne doit jamais promouvoir la capacité à "active".
+ * fetchImpl injectable pour les tests sans réseau.
  */
 
 const DEFAULT_MODEL = process.env.AXIOM_MODEL || "gpt-6.1-sol";
 const DEFAULT_BASE = process.env.AXIOM_BASE_URL || "https://api.openai.com/v1";
 
 export class OpenAIProvider extends InferenceProvider {
-  constructor({ apiKey, model, baseUrl } = {}) {
+  constructor({ apiKey, model, baseUrl, fetchImpl = null, delaiSondeMs = 3000 } = {}) {
     super();
     this._apiKey = apiKey || process.env.OPENAI_API_KEY || "";
     this._model = model || DEFAULT_MODEL;
     this._baseUrl = baseUrl || DEFAULT_BASE;
+    this._fetch = fetchImpl || ((...args) => fetch(...args));
+    this._delaiSondeMs = delaiSondeMs;
   }
 
   get id() { return "openai-responses"; }
-  get version() { return "1.0.0"; }
+  get version() { return "1.1.0"; }
 
   get capabilities() {
     return { text: true, image: false, audio: false, video: false, streaming: true };
@@ -28,19 +37,55 @@ export class OpenAIProvider extends InferenceProvider {
 
   get model() { return this._model; }
 
+  /**
+   * Sonde de santé RÉELLE : GET /models ne consomme aucun token.
+   * Renvoie ok:false si la clé est absente OU invalide (HTTP 401/403)
+   * OU si le fournisseur est inaccessible.
+   * Ne lève jamais : le registre agrège.
+   */
   async health() {
     if (!this._apiKey) {
       return { ok: false, reason: "OPENAI_API_KEY absente de l'environnement serveur" };
     }
-    return { ok: true, provider: this.id, model: this._model };
+    try {
+      const controleur = new AbortController();
+      const minuteur = setTimeout(() => controleur.abort(), this._delaiSondeMs);
+      let reponse;
+      try {
+        reponse = await this._fetch(this._baseUrl + "/models", {
+          method: "GET",
+          headers: { Authorization: "Bearer " + this._apiKey },
+          signal: controleur.signal,
+        });
+      } finally {
+        clearTimeout(minuteur);
+      }
+      if (reponse && reponse.ok) {
+        return {
+          ok: true,
+          provider: this.id,
+          model: this._model,
+          sonde: "GET /models",
+          statut: reponse.status,
+        };
+      }
+      return {
+        ok: false,
+        reason: "sonde /models rejetée (HTTP " + (reponse ? reponse.status : "?") + ") : clé invalide ou refusée",
+        statut: reponse ? reponse.status : null,
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        reason: "sonde inaccessible : " + String(e && e.message ? e.message : e),
+      };
+    }
   }
 
   estimateCost(input) {
-    // Estimation grossière et annoncée comme telle : ~4 caractères par token.
     const texte = this._aplatir(input);
     const tokensEntree = Math.ceil(texte.length / 4);
     const tokensSortie = Math.min(input?.maxOutputTokens || 1200, 1200);
-    // Tarif d'ordre de grandeur, à recalibrer avec les vrais tarifs du compte.
     const montant = (tokensEntree * 0.0000025) + (tokensSortie * 0.00001);
     return {
       unit: "USD_estime",
@@ -100,7 +145,7 @@ export class OpenAIProvider extends InferenceProvider {
     }
 
     const debut = Date.now();
-    const reponse = await fetch(this._baseUrl + "/responses", {
+    const reponse = await this._fetch(this._baseUrl + "/responses", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

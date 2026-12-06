@@ -1,22 +1,6 @@
 import { MemoireAxiom } from "./MemoireAxiom.js";
 import { ProviderRegistry } from "./ProviderRegistry.js";
 
-/**
- * NericxCore — orchestration centrale.
- *
- * IDENTITE_NERICX.md : « Néricx est l'intelligence centrale fonctionnelle
- * du système AXIOM. Ce n'est pas un simple écran de chat, un plugin
- * extérieur ou un alias d'un fournisseur de modèle. »
- *
- * Concrètement, cela veut dire que ce fichier ne contient le nom
- * d'AUCUN fournisseur. Il porte :
- *   - l'identité et les règles de vérité,
- *   - la boucle de fonctionnement en 9 étapes,
- *   - la mémoire et le registre de capacités,
- *   - la politique de réponse.
- * Le langage lui est fourni par une interface InferenceProvider.
- */
-
 export const IDENTITE = {
   nom: "Néricx",
   systeme: "AXIOM",
@@ -51,21 +35,22 @@ const INSTRUCTIONS_SYSTEME = [
 ].join("\n");
 
 export class NericxCore {
-  constructor({ registry, providers = [], memoire } = {}) {
+  /**
+   * confianceReponse : confiance attribuée aux épisodes issus du substrat.
+   * CONVENTION déclarée, pas une mesure (audit 2026-12-06, branche
+   * recherche/audit-mistral-2026-12-06 : une constante du format doit être
+   * nommée comme convention, jamais laissée en dur anonyme).
+   */
+  constructor({ registry, providers = [], memoire, confianceReponse = 0.7 } = {}) {
     this.registry = registry || new ProviderRegistry();
     this.memoire = memoire || new MemoireAxiom();
     this.providerTexte = null;
+    this.confianceReponse = confianceReponse;
     for (const p of providers) {
       this.enregistrerProvider(p);
     }
   }
 
-  /**
-   * Enregistre un substrat d'inférence. Le Core ne connaît que son
-   * interface : id, version, capabilities, health, run.
-   * `statut` reste "a_connecter" tant que la sonde de santé n'a pas
-   * confirmé la capacité — c'est la Definition of done de la roadmap.
-   */
   enregistrerProvider(provider) {
     if (!provider || typeof provider.run !== "function") {
       throw new Error("Fournisseur invalide : run() manquant");
@@ -85,7 +70,7 @@ export class NericxCore {
     return provider;
   }
 
-  /** Sonde le substrat et promeut la capacité texte à "active" si elle répond. */
+  /** Sonde le substrat et promeut la capacité texte à active si elle répond. */
   async activer() {
     if (!this.providerTexte) {
       return { ok: false, raison: "Aucun substrat d'inférence enregistré." };
@@ -103,7 +88,7 @@ export class NericxCore {
   }
 
   /**
-   * Boucle de fonctionnement (IDENTITE_NERICX.md), étapes 1 à 9.
+   * Boucle de fonctionnement, étapes 1 à 9.
    * Renvoie la réponse ET la trace de décision, pour que rien ne soit
    * présenté comme magique.
    */
@@ -152,7 +137,6 @@ export class NericxCore {
     }
 
     if (!this.providerTexte || !texteActif) {
-      // Une capacité non connectée est affichée comme telle, jamais simulée.
       trace.etapes.push({ etape: 6, action: "abstention", raison: "substrat texte non actif" });
       const raisons = {};
       for (const c of capacityEtat) raisons[c.capacite] = c.statut;
@@ -172,7 +156,7 @@ export class NericxCore {
     const contexteMemoire = souvenirs.length
       ? "Souvenirs pertinents (avec leur statut épistémique) :\n" +
         souvenirs
-          .map((s) => `- [${s.id} · ${s.statut} · confiance ${s.confiance} · source ${s.provenance}] ${s.contenu}`)
+          .map((s) => "- [" + s.id + " · " + s.statut + " · confiance " + s.confiance + " · source " + s.provenance + "] " + s.contenu)
           .join("\n")
       : "";
 
@@ -180,13 +164,17 @@ export class NericxCore {
       ? INSTRUCTIONS_SYSTEME + "\n\n" + contexteMemoire
       : INSTRUCTIONS_SYSTEME;
 
-    let resultat;
-    try {
-      resultat = await this.providerTexte.run({
+    const appelerSubstrat = async () => {
+      return this.providerTexte.run({
         messages: historique,
         instructions,
         maxOutputTokens: maxOutputTokens || 1200,
       });
+    };
+
+    let resultat;
+    try {
+      resultat = await appelerSubstrat();
     } catch (e) {
       trace.etapes.push({ etape: 8, action: "echec_execution", erreur: String(e && e.message) });
       return {
@@ -199,24 +187,56 @@ export class NericxCore {
     trace.etapes.push({ etape: 6, action: "execution", latenceMs: resultat.latencyMs });
 
     // 7. Vérifier le résultat et son incertitude
-    const reponse = String(resultat.text || "").trim();
-    const videReponse = reponse.length === 0;
+    let reponse = String(resultat.text || "").trim();
+    let videReponse = reponse.length === 0;
     trace.etapes.push({ etape: 7, action: "verification", reponseVide: videReponse });
+
+    // 9. Réviser si le résultat est inexploitable — RÉELLEMENT (audit 2026-12-06) :
+    // l'étape 9 était un stub. Désormais une réponse vide déclenche UN SEUL
+    // rejouement ; si la seconde tentative est encore vide, le noyau l'aveu
+    // (code REPONSE_VIDE) au lieu de continuer comme si tout allait bien.
+    if (videReponse) {
+      trace.etapes.push({ etape: 9, action: "revision", note: "réponse vide, rejouement unique" });
+      try {
+        resultat = await appelerSubstrat();
+      } catch (e) {
+        trace.etapes.push({ etape: 9, action: "revision_echouee", erreur: String(e && e.message) });
+        return {
+          ok: false,
+          code: e && e.code ? e.code : "ERREUR_EXECUTION",
+          texte: "Échec du rejouement : " + String(e && e.message ? e.message : e),
+          trace,
+        };
+      }
+      reponse = String(resultat.text || "").trim();
+      videReponse = reponse.length === 0;
+      trace.etapes.push({
+        etape: 9,
+        action: "verification_rejeu",
+        reponseVide: videReponse,
+        latenceMsRejeu: resultat.latencyMs,
+      });
+
+      if (videReponse) {
+        trace.etapes.push({ etape: 9, action: "aveu_echec", note: "deux réponses vides consécutives" });
+        return {
+          ok: false,
+          code: "REPONSE_VIDE",
+          texte: "Le substrat a renvoyé deux réponses vides consécutives. Aucune réponse exploitable.",
+          trace,
+        };
+      }
+    }
 
     // 8. Enregistrer les traces utiles
     this.memoire.enregistrer({
       sujet: objectif.slice(0, 120),
       contenu: reponse.slice(0, 800) || "(réponse vide)",
-      provenance: `substrat:${resultat.provider}/${resultat.model}`,
+      provenance: "substrat:" + resultat.provider + "/" + resultat.model,
       statut: "modele",
-      confiance: videReponse ? 0.1 : 0.7,
+      confiance: this.confianceReponse,
     });
     trace.etapes.push({ etape: 8, action: "trace_enregistree", memoireTaille: this.memoire.taille });
-
-    // 9. Réviser si le résultat est inexploitable
-    if (videReponse) {
-      trace.etapes.push({ etape: 9, action: "revision", note: "réponse vide, à rejouer" });
-    }
 
     trace.fin = new Date().toISOString();
     return {
