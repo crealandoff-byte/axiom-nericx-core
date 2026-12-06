@@ -1,10 +1,23 @@
 /**
  * POST /api/chat — point d'entrée de la conversation.
  *
- * La clé API vit uniquement ici, côté serveur (ARCHITECTURE.md
- * principe 3 : « Aucune clé privée dans le navigateur ou le dépôt »).
- * Le client n'envoie que du texte ; il ne peut pas choisir le modèle
- * ni lire la configuration.
+ * La clé API vit uniquement ici, côté serveur. Le client n'envoie que du
+ * texte ; il ne peut pas choisir le modèle ni lire la configuration.
+ *
+ * Correctifs de la branche recherche/audit-mistral-2026-12-06 :
+ *
+ * DÉFAUT E (cache) : l'ancien code mettait le noyau en cache même si
+ * activer() échouait, et les requêtes suivantes s'abstenaient jusqu'au
+ * redéploiement. Désormais le noyau n'est caché QUE si la sonde de santé
+ * a réussi ; tant qu'elle échoue, chaque requête relance la sonde (coût :
+ * un GET /models sans token, déclaré acceptable).
+ *
+ * RATE LIMITING (roadmap étape 2, version minimale honnête) : seau à
+ * jetons par IP en mémoire. LIMITES DÉCLARÉES : mémoire d'instance —
+ * sur serverless multi-instances, chaque instance a son propre compteur,
+ * ce n'est PAS une protection frontale ; une vraie protection exige un
+ * stockage partagé (Upstash, Redis) ou l'edge. Cette version borne le
+ * coût du pire cas PAR INSTANCE, ce que l'ancien code ne bornait pas.
  */
 
 import { NericxCore } from "../../services/axiom-core/NericxCore.js";
@@ -15,27 +28,54 @@ import { OpenAIProvider } from "../../providers/text/OpenAIProvider.js";
 const LIMITE_ENTREE = 12000;
 const LIMITE_MESSAGES = 40;
 
+// Rate limiting : R requests par fenêtre de W secondes, par IP, par instance.
+const RATE_FENETRE_MS = 60_000;
+const RATE_MAX = 20;
+
 // Mémoire partagée le temps de vie de l'instance de fonction.
-// Persistante = étape suivante (base relationnelle).
 const memoirePartagee = new MemoireAxiom({ limite: 300 });
+const compteurs = new Map(); // ip -> { fenetreDebut, compte }
 
 let core = null;
 
+function ipDepuisEvent(event) {
+  const h = (event && event.headers) || {};
+  return String(h["x-nrf-client-ip"] || h["client-ip"] || h["x-forwarded-for"] || "inconnu");
+}
+
+function autoriserRequete(ip, maintenant = Date.now()) {
+  let c = compteurs.get(ip);
+  if (!c || maintenant - c.fenetreDebut >= RATE_FENETRE_MS) {
+    c = { fenetreDebut: maintenant, compte: 0 };
+    compteurs.set(ip, c);
+  }
+  c.compte += 1;
+  return c.compte <= RATE_MAX;
+}
+
+/**
+ * Noyau en cache UNIQUEMENT si la sonde de santé a réussi (défaut E).
+ * Tant que la sonde échoue, on reconstruit à chaque requête.
+ */
 async function obtenirCore() {
   if (core) return core;
   const registry = new ProviderRegistry();
   const substrat = new OpenAIProvider();
-  core = new NericxCore({ registry, providers: [substrat], memoire: memoirePartagee });
-  await core.activer();
-  return core;
+  const candidat = new NericxCore({ registry, providers: [substrat], memoire: memoirePartagee });
+  const activation = await candidat.activer();
+  if (activation.ok) {
+    core = candidat;
+  }
+  return candidat;
 }
 
-function repondre(code, corps) {
+function repondre(code, corps, entetesSup) {
   return {
     statusCode: code,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      ...(entetesSup || {}),
     },
     body: JSON.stringify(corps),
   };
@@ -47,6 +87,15 @@ export async function handler(event) {
   }
   if (event.httpMethod !== "POST") {
     return repondre(405, { ok: false, erreur: "Méthode non autorisée. Utilise POST." });
+  }
+
+  // Rate limiting AVANT tout travail : une requête refusée ne coûte rien.
+  const ip = ipDepuisEvent(event);
+  if (!autoriserRequete(ip)) {
+    return repondre(429, {
+      ok: false,
+      erreur: "Trop de requêtes. Réessaie dans une minute.",
+    }, { "Retry-After": "60" });
   }
 
   let charge = null;
@@ -81,10 +130,8 @@ export async function handler(event) {
       maxOutputTokens: Math.min(Number(charge.maxOutputTokens) || 1200, 4000),
     });
 
-    // Le noyau ne renvoie `capacites` que dans le chemin nominal :
-    // en cas d'abstention, on interroge le registre pour que le client
-    // affiche toujours l'etat reel des capacites, jamais un tableau vide
-    // qu'il interpreterait comme "aucune capacite".
+    // En cas d'abstention, on interroge le registre pour que le client
+    // affiche toujours l'état réel des capacités.
     const capacites = Array.isArray(resultat.capacites) && resultat.capacites.length
       ? resultat.capacites
       : moteur.registry.etat().map((c) => ({
@@ -92,7 +139,6 @@ export async function handler(event) {
           statut: c.statut, actif: c.actif, contrat: c.contrat,
         }));
 
-    // On renvoie la trace : rien n'est présenté comme magique.
     return repondre(resultat.ok ? 200 : 503, {
       ok: resultat.ok,
       texte: resultat.texte || "",
@@ -110,3 +156,6 @@ export async function handler(event) {
     });
   }
 }
+
+// Exports de test : prédictions E1-E3 de tests/chat.test.mjs.
+export const _test = { obtenirCore, autoriserRequete, ipDepuisEvent, RATE_MAX, reinitialiserCache: () => { core = null; } };
